@@ -1,3 +1,4 @@
+// language: Kotlin, file: MainActivity.kt, target: Android 8+ (API 26+)
 // [crez]
 package com.crez.macro
 
@@ -9,10 +10,37 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.*
+import java.io.PrintWriter
+import java.io.StringWriter
 
 class MainActivity : Activity() {
+    private fun trace(e: Throwable): String {
+        val w = StringWriter(); e.printStackTrace(PrintWriter(w)); return w.toString()
+    }
+
+    private fun show(t: String) {
+        val sv = ScrollView(this)
+        sv.addView(TextView(this).apply {
+            text = "ОШИБКА, сделай скриншот:\n\n$t"; textSize = 11f
+            setTextIsSelectable(true); setPadding(24, 24, 24, 24)
+        })
+        setContentView(sv)
+    }
+
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
+        val prefs = getSharedPreferences("crash", 0)
+        Thread.setDefaultUncaughtExceptionHandler { _, e ->
+            prefs.edit().putString("last", trace(e)).commit()
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
+        val old = prefs.getString("last", null)
+        if (old != null) { prefs.edit().remove("last").apply(); show(old); return }
+        try { buildUi() } catch (e: Throwable) { show(trace(e)) }
+    }
+
+    // [crez]
+    private fun buildUi() {
         val d = resources.displayMetrics.density
         val pad = (16 * d).toInt()
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
