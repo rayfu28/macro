@@ -1,76 +1,115 @@
-// language: Kotlin, file: MainActivity.kt, target: Android 8+ (API 26+)
+// language: Kotlin, file: MacroService.kt, target: Android 8+ (API 26+)
 // [crez]
 package com.crez.macro
 
-import android.app.Activity
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.content.Intent
-import android.os.Bundle
-import android.provider.Settings
-import android.text.InputType
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
-import android.view.ViewGroup
-import android.widget.*
-import java.io.PrintWriter
-import java.io.StringWriter
+import android.view.MotionEvent
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.widget.TextView
+import kotlin.math.abs
 
-class MainActivity : Activity() {
-    private fun trace(e: Throwable): String {
-        val w = StringWriter(); e.printStackTrace(PrintWriter(w)); return w.toString()
-    }
+class MacroService : AccessibilityService() {
+    companion object { @Volatile var inst: MacroService? = null }
 
-    private fun show(t: String) {
-        val sv = ScrollView(this)
-        sv.addView(TextView(this).apply {
-            text = "ОШИБКА, сделай скриншот:\n\n$t"; textSize = 11f
-            setTextIsSelectable(true); setPadding(24, 24, 24, 24)
-        })
-        setContentView(sv)
-    }
+    private val h = Handler(Looper.getMainLooper())
+    private var btn: TextView? = null
+    private var steps = emptyList<Step>()
+    private var idx = 0
+    private var loopsLeft = 0
+    private var running = false
 
-    override fun onCreate(s: Bundle?) {
-        super.onCreate(s)
-        val prefs = getSharedPreferences("crash", 0)
-        Thread.setDefaultUncaughtExceptionHandler { _, e ->
-            prefs.edit().putString("last", trace(e)).commit()
-            android.os.Process.killProcess(android.os.Process.myPid())
+    override fun onServiceConnected() { inst = this }
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+    override fun onInterrupt() { stopMacro() }
+    override fun onUnbind(i: Intent?): Boolean { hideButton(); inst = null; return super.onUnbind(i) }
+
+    // [crez]
+    fun showButton() {
+        if (btn != null) return
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val d = resources.displayMetrics.density
+        val size = (56 * d).toInt()
+        val b = TextView(this).apply {
+            text = "▶"; textSize = 22f; gravity = Gravity.CENTER; setTextColor(Color.WHITE)
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xAA1E88E5.toInt()) }
         }
-        val old = prefs.getString("last", null)
-        if (old != null) { prefs.edit().remove("last").apply(); show(old); return }
-        try { buildUi() } catch (e: Throwable) { show(trace(e)) }
+        val p = WindowManager.LayoutParams(
+            size, size, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        )
+        p.gravity = Gravity.TOP or Gravity.START
+        p.x = (24 * d).toInt(); p.y = (200 * d).toInt()
+        var sx = 0f; var sy = 0f; var ox = 0; var oy = 0; var moved = false
+        b.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = p.x; oy = p.y; moved = false }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - sx; val dy = e.rawY - sy
+                    if (abs(dx) > 10 * d || abs(dy) > 10 * d) moved = true
+                    if (moved) { p.x = ox + dx.toInt(); p.y = oy + dy.toInt(); wm.updateViewLayout(b, p) }
+                }
+                MotionEvent.ACTION_UP -> if (!moved) toggle()
+            }
+            true
+        }
+        wm.addView(b, p); btn = b
+    }
+
+    fun hideButton() {
+        stopMacro()
+        btn?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }
+        btn = null
     }
 
     // [crez]
-    private fun buildUi() {
-        val d = resources.displayMetrics.density
-        val pad = (16 * d).toInt()
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
+    private fun toggle() { if (running) stopMacro() else startMacro() }
 
-        val script = EditText(this).apply {
-            setText(Cfg.script(this@MainActivity)); minLines = 8; gravity = Gravity.TOP
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            hint = "tap x y hold wait\nswipe x1 y1 x2 y2 dur wait"
-        }
-        val loops = EditText(this).apply {
-            setText(Cfg.loops(this@MainActivity).toString()); inputType = InputType.TYPE_CLASS_NUMBER
-            hint = "повторов (0 = бесконечно)"
-        }
-        fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; setOnClickListener { f() } }
-        fun save() = Cfg.save(this, script.text.toString(), loops.text.toString().toIntOrNull() ?: 0)
+    private fun startMacro() {
+        steps = Cfg.parse(Cfg.script(this))
+        if (steps.isEmpty()) return
+        loopsLeft = Cfg.loops(this)
+        idx = 0; running = true
+        btn?.text = "■"
+        next()
+    }
 
-        root.addView(TextView(this).apply { text = "Макрос (tap/swipe, мс):" })
-        root.addView(script, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        root.addView(loops)
-        root.addView(btn("1. Включить службу (Спец. возможности)") {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        })
-        root.addView(btn("2. Сохранить и показать плавающую кнопку") {
-            save()
-            val svc = MacroService.inst
-            if (svc == null) Toast.makeText(this, "Сначала включи службу Macro Overlay", Toast.LENGTH_LONG).show()
-            else { svc.showButton(); moveTaskToBack(true) }
-        })
-        root.addView(btn("Скрыть кнопку") { MacroService.inst?.hideButton() })
-        setContentView(root)
+    private fun stopMacro() {
+        running = false
+        h.removeCallbacksAndMessages(null)
+        btn?.text = "▶"
+    }
+
+    private fun next() {
+        if (!running) return
+        if (idx >= steps.size) {
+            idx = 0
+            if (loopsLeft > 0 && --loopsLeft == 0) { stopMacro(); return }
+        }
+        val s = steps[idx++]
+        val path = Path()
+        val (dur, wait) = when (s) {
+            is Step.Tap -> { path.moveTo(s.x, s.y); Pair(s.hold, s.wait) }
+            is Step.Swipe -> { path.moveTo(s.x1, s.y1); path.lineTo(s.x2, s.y2); Pair(s.dur, s.wait) }
+        }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, dur.coerceAtLeast(1)))
+            .build()
+        val cb = object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(x: GestureDescription?) { h.postDelayed({ next() }, wait) }
+            override fun onCancelled(x: GestureDescription?) { h.postDelayed({ next() }, wait) }
+        }
+        if (!dispatchGesture(g, cb, null)) stopMacro()
     }
 }
 // [crez]
