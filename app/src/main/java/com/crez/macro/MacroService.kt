@@ -16,17 +16,19 @@ import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.TextView
+import java.util.concurrent.Executors
 import kotlin.math.abs
 
 class MacroService : AccessibilityService() {
     companion object { @Volatile var inst: MacroService? = null }
 
     private val h = Handler(Looper.getMainLooper())
+    private val exec = Executors.newSingleThreadExecutor()
     private var btn: TextView? = null
     private var steps = emptyList<Step>()
     private var idx = 0
     private var loopsLeft = 0
-    private var running = false
+    @Volatile private var running = false
 
     override fun onServiceConnected() { inst = this }
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
@@ -97,10 +99,26 @@ class MacroService : AccessibilityService() {
             if (loopsLeft > 0 && --loopsLeft == 0) { stopMacro(); return }
         }
         val s = steps[idx++]
+        val wait = when (s) { is Step.Tap -> s.wait; is Step.Swipe -> s.wait }
+
+        val inj = Injector.svc
+        if (inj != null) {
+            exec.execute {
+                try {
+                    when (s) {
+                        is Step.Tap -> inj.tap(s.x, s.y, s.hold.toInt())
+                        is Step.Swipe -> inj.swipe(s.x1, s.y1, s.x2, s.y2, s.dur.toInt())
+                    }
+                } catch (_: Throwable) {}
+                if (running) h.postDelayed({ next() }, wait)
+            }
+            return
+        }
+
         val path = Path()
-        val (dur, wait) = when (s) {
-            is Step.Tap -> { path.moveTo(s.x, s.y); Pair(s.hold, s.wait) }
-            is Step.Swipe -> { path.moveTo(s.x1, s.y1); path.lineTo(s.x2, s.y2); Pair(s.dur, s.wait) }
+        val dur = when (s) {
+            is Step.Tap -> { path.moveTo(s.x, s.y); s.hold }
+            is Step.Swipe -> { path.moveTo(s.x1, s.y1); path.lineTo(s.x2, s.y2); s.dur }
         }
         val g = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, dur.coerceAtLeast(1)))
